@@ -1,24 +1,110 @@
 # -- coding: utf-8 --
-from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
-from astrbot.api.star import Context, Star, register
+from astrbot.api.event import filter, AstrMessageEvent
+from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api import logger
 import astrbot.api.message_components as Comp
-from collections import deque
 from astrbot.api import AstrBotConfig
 
-import time
+import asyncio
 import json
 import random
+import re
 import os
+import shutil
+import subprocess
+import tempfile
+import time
 
-# DATA_FILE = os.path.join(
-#     os.getcwd(),
-#     "data", "plugins", "astrbot_plugin_ccb_plus", "ccb.json"
-# )
+PLUGIN_NAME = "astrbot_plugin_ccb_super"
+NICK_CACHE_LIMIT = 5000  # 昵称缓存上限，防止多群长期运行无限膨胀
 
-DATA_FILE = "data/ccb.json"
+# OneBot 系适配器（aiocqhttp / NapCat / LLOneBot / Lagrange 等）：
+# 只有这类平台才能查群成员资料、用 qlogo 头像。
+ONEBOT_PLATFORM_NAMES = {
+    "aiocqhttp", "onebot", "onebot_v11", "napcat", "llonebot", "lagrange",
+}
 
-LOG_FILE = "data/ccb_log.json"
+
+def _resolve_data_dir() -> str:
+    """插件数据目录。优先用 AstrBot 提供的 data/plugin_data/<plugin>。"""
+    try:
+        path = StarTools.get_data_dir(PLUGIN_NAME)
+        os.makedirs(path, exist_ok=True)
+        return str(path)
+    except Exception as exc:  # 脱离 AstrBot 运行时（如单测）时的兜底
+        fallback = os.path.join("data", "plugin_data", PLUGIN_NAME)
+        os.makedirs(fallback, exist_ok=True)
+        logger.warning(f"[ccb] 无法解析插件数据目录，回退到 {fallback}: {exc}")
+        return fallback
+
+
+DATA_DIR = _resolve_data_dir()
+DATA_FILE = os.path.join(DATA_DIR, "ccb.json")
+LOG_FILE = os.path.join(DATA_DIR, "ccb_log.json")
+NICK_FILE = os.path.join(DATA_DIR, "nick_cache.json")
+
+
+def _migrate_legacy_data() -> None:
+    """旧版把数据写在相对路径 data/ccb.json，升级后首次启动自动搬迁。"""
+    for legacy, new in (("data/ccb.json", DATA_FILE), ("data/ccb_log.json", LOG_FILE)):
+        try:
+            if (
+                os.path.exists(legacy)
+                and not os.path.exists(new)
+                and os.path.abspath(legacy) != os.path.abspath(new)
+            ):
+                shutil.copy2(legacy, new)
+                logger.info(f"[ccb] 已迁移历史数据 {legacy} -> {new}")
+        except Exception as exc:
+            logger.warning(f"[ccb] 迁移 {legacy} 失败: {exc}")
+
+
+_migrate_legacy_data()
+
+
+def cleanup_old_reports(max_age: int = 3600) -> None:
+    """清理历史报告图片，避免 /tmp 长期堆积。"""
+    tmpdir = tempfile.gettempdir()
+    now = time.time()
+    try:
+        for name in os.listdir(tmpdir):
+            if not (name.startswith("ccb_report_") or name.startswith("ccb_global_")):
+                continue
+            path = os.path.join(tmpdir, name)
+            try:
+                if now - os.path.getmtime(path) > max_age:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def get_platform(event) -> str:
+    try:
+        return (event.get_platform_name() or "").lower()
+    except Exception:
+        return ""
+
+
+def is_onebot(event) -> bool:
+    """是否 OneBot 系平台（可查成员资料 / 用 QQ 头像）。"""
+    return get_platform(event) in ONEBOT_PLATFORM_NAMES
+
+
+def is_qq_official(event) -> bool:
+    """是否 QQ 官方机器人（qq_official / qq_official_webhook）。"""
+    return get_platform(event).startswith("qq_official")
+
+
+def short_uid(uid) -> str:
+    """官方机器人的 openid 很长，展示时截短，避免刷屏。"""
+    uid = str(uid or "")
+    if not uid:
+        return "未知"
+    if len(uid) > 10:
+        return f"群友{uid[-4:]}"
+    return uid
 
 a1 = "id"       # qq号
 a2 = "num"      # 北朝次数
@@ -27,34 +113,110 @@ a4 = "ccb_by"   # 被谁朝了
 a5 = "max"      # 最大值
 a6 = "climax"   # 绝顶次数
 
-def get_avatar(user_id: str) -> bytes:
+def get_avatar(user_id: str) -> str:
+    """QQ 号头像直链，仅 OneBot 系平台可用（官方机器人拿不到 QQ 号）。"""
     return f"https://q4.qlogo.cn/headimg_dl?dst_uin={user_id}&spec=640"
+
+
+# 报告图片字体：优先插件自带，再找系统常见中文字体，最后退回 Pillow 默认字体
+_FONT_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "res", "wqy-microhei.ttc"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "res", "font.ttf"),
+    "/tmp/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+]
+
+_font_warned = False
+_system_font_checked = False
+_system_font_path = None
+
+
+def _system_cjk_font():
+    """用 fontconfig 找一个能显示中文的字体（Linux 常见）。"""
+    global _system_font_checked, _system_font_path
+    if _system_font_checked:
+        return _system_font_path
+    _system_font_checked = True
+    try:
+        out = subprocess.run(
+            ["fc-match", "-f", "%{file}", ":lang=zh"],
+            capture_output=True, text=True, timeout=3,
+        )
+        path = (out.stdout or "").strip()
+        if path and os.path.exists(path):
+            _system_font_path = path
+    except Exception:
+        pass
+    return _system_font_path
+
+
+def load_font(size: int):
+    """按候选顺序加载中文字体，全部缺失时退回默认字体（不再直接崩溃）。"""
+    global _font_warned
+    from PIL import ImageFont
+
+    candidates = list(_FONT_CANDIDATES)
+    system_font = _system_cjk_font()
+    if system_font:
+        candidates.append(system_font)
+
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    if not _font_warned:
+        _font_warned = True
+        logger.warning(
+            "[ccb] 未找到中文字体，报告图片将使用默认字体（中文可能显示为方块）。"
+            "建议把字体放到插件目录 res/wqy-microhei.ttc"
+        )
+    return ImageFont.load_default()
+
 
 def makeit(group_data, target_user_id):
     return 1 if any(item.get(a1) == target_user_id for item in group_data) else 2
 
-@register("ccb", "Koikokokokoro", "和群友赛博sex的插件PLUS", "1.1.4")
+@register("ccb", "Bamboorat0908", "和群友赛博ccb的娱乐插件增强版", "1.2.0")
 class ccb(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
-        self.ban_duration = config.get("yw_ban_duration")      # 禁用时长（秒）
-        self.yw_reset_timeout = config.get("yw_reset_timeout")  # 连续ccb计数重置时间（秒）
+        self.ban_duration = self._as_int(config.get("yw_ban_duration"), 3600)      # 禁用时长（秒）
+        self.yw_reset_timeout = self._as_int(config.get("yw_reset_timeout"), 300)  # 连续ccb计数重置时间（秒）
         self.ban_list = {}
         self.ccb_counts = {}  # actor_id -> 连续ccb次数（用于逐级递进概率）
         self.ccb_last_time = {}  # actor_id -> 上次ccb时间戳
-        self.white_list  = config.get("white_list")
-        self.selfdo = self.config.get("self_ccb", False)         # 0721 默认为否
-        self.crit_prob  =   self.config.get("crit_prob")
-        self.is_log =   self.config.get("is_log")           # 完整日志，默认为false
+        self.white_list = [str(x) for x in (config.get("white_list") or [])]
+        self.selfdo = self._as_bool(config.get("self_ccb", False))         # 0721 默认为否
+        self.crit_prob = self._as_float(config.get("crit_prob"), 0.2)
+        self.is_log = self._as_bool(config.get("is_log", False))           # 完整日志，默认为false
         self.struggle_fails = {}  # "actor_id:target_id" -> True，记录挣脱事件
         self.special_struggle_count = {}  # "actor_id:target_id" -> 针对特殊用户的ccb次数
         self.climax_cooldown = {}  # target_user_id -> 冷却结束时间戳（30min绝顶冷却）
         self.combo_data = {}  # "actor:target" -> {"count": N, "time": timestamp}
         self.cooldown_attempts = {}  # "actor_id:target_id" -> 冷却期间尝试ccb的次数
         self.actor_daily = {}  # "actor_id:YYYY-MM-DD" -> ccb_count (每日统计)
-        # 群ccb开关，默认全开，存储被禁用的群号
+        # 群ccb开关，默认全开，存储被禁用的群号（会持久化到 _meta）
         self._disabled_groups = set()
+        # 特殊用户（专属挣脱/更高绝顶概率），可用配置覆盖
+        raw_special = config.get("special_users")
+        if raw_special is None:
+            raw_special = ["743901524"]
+        self.special_users = {str(x) for x in raw_special if str(x).strip()}
+        # 管理员白名单：官方机器人拿不到群角色时用来自救
+        self.admin_ids = {str(x) for x in (config.get("admin_ids") or [])}
+        # 写数据串行化，避免并发 ccb 丢更新
+        self._lock = asyncio.Lock()
+        # 昵称缓存：官方机器人 / 其他平台靠它兜底显示
+        self._nick_cache = self._load_nick_cache()
+        self._load_meta()
         # 成就定义
         self.achievement_defs = [
             {"id": "first_ccb", "name": "初体验", "icon": "🐣", "desc": "第一次ccb成功"},
@@ -66,25 +228,292 @@ class ccb(Star):
             {"id": "all_achievements", "name": "全成就", "icon": "🌟", "desc": "解锁以上全部成就"},
         ]
 
+    # ---------- 配置/数据基础工具 ----------
+    @staticmethod
+    def _as_bool(value, default=False) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return default
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _as_int(value, default=0) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _as_float(value, default=0.0) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _combo_text(self, combo_count: int) -> str:
+        """连击文案：按连击数分档，不足 3 连返回空串。"""
+        if combo_count >= 7:
+            return random.choice([
+                f"♡ ♡ ♡ 第{combo_count}连……分不清现实与梦境的边界了……♡ 整个人都被你的温度填满……意识在甘美的漩涡中融化……已经……回不去了……♡ ♡ ♡",
+                f"♡ ♡ ♡ 第{combo_count}连……♡ 灵魂都被你抽走了……身体不再属于自己……每一次冲击都让脚尖绷直、眼前发白……♡ ♡ ♡ 已经……彻底是你的形状了……",
+                f"♡ ♡ ♡ 第{combo_count}连了……♡ 全身的每一寸都记住了你的节奏……♡ 感觉快要坏掉了……但是停不下来……♡ ♡ ♡ 继续……把我弄坏也可以的……请继续……♡",
+                f"♡ ♡ ♡ 第{combo_count}连……♡ 视野在破碎重组……♡ 每一次都被贯穿得更深……身体变得好奇怪……♡ ♡ ♡ 我已经……分不清哪里是界限了……好舒服……♡",
+                f"♡ ♡ ♡ 第{combo_count}次了……♡ 脑子里全是白色的泡泡……♡ 被反复送上去又拉回来……♡ ♡ ♡ 我已经……不再是原来的我了……是你的人偶……是你的东西……♡",
+            ])
+        elif combo_count >= 5:
+            return random.choice([
+                f"♡ ♡ 第{combo_count}连……脑海里只剩下你的触感……♡ 身体擅自记住了节奏……明明应该抗拒的……却不由自主地迎合上去……♡ ♡",
+                f"♡ ♡ 第{combo_count}连了……♡ 身体深处有什么东西在悄悄改变……♡ 每一下都带起一阵酥麻……我已经……开始期待下一次了……♡ ♡",
+                f"♡ ♡ 第{combo_count}连……♡ 耳朵好热……心跳好吵……♡ 明明应该累了的……身体却越发敏感……♡ 再这样下去真的会坏掉的……但是……不想停下……♡ ♡",
+                f"♡ ♡ 第{combo_count}连持续中……♡ 腰在发抖……呼吸变得好浅……♡ 每一次冲击都让视线模糊一点……♡ 好舒服……脑袋变得轻飘飘的……♡ ♡",
+                f"♡ ♡ 第{combo_count}了……♡ 连思考都变得困难……♡ 只知道你的温度和你的存在……♡ 身体已经自作主张地开始回应了……真丢人……但是又很幸福……♡ ♡",
+            ])
+        elif combo_count >= 3:
+            return random.choice([
+                f"♡ 第{combo_count}次了……身体微微颤抖着……♡ 被反复送到边缘又拉回来……好舒服……脑袋变得好奇怪……♡",
+                f"♡ 第{combo_count}次……♡ 热度在身体里堆积……♡ 每一次都让呼吸变得更急促一点……♡ 意识开始变得朦朦胧胧……好舒服……",
+                f"♡ 第{combo_count}次了喵……♡ 身体开始记住你的节奏了……♡ 连膝盖都在轻轻打颤……♡ 但是……还想要更多……♡",
+                f"♡ 第{combo_count}次……♡ 被连续ccb到意识开始模糊……♡ 身体酥酥麻麻的……好像泡在温暖的水里一样……♡ 好安心……好舒服……",
+                f"♡ 第{combo_count}次了……♡ 尾椎骨传来一阵阵酥麻……♡ 明明才刚结束……身体深处又开始期待了……♡ 好奇怪……但是不想停下来……♡",
+            ])
+        return ""
+
     def _calc_yw_prob(self, count):
         """计算逐级递进养胃概率：min(0.02 × count², 1.0)"""
         return min(0.02 * (count ** 2), 1.0)
 
+    def _gc_state(self, now: float) -> None:
+        """回收过期的内存状态，避免长时间运行越积越多。"""
+        for key in [k for k, v in self.combo_data.items() if now - v.get("time", 0) > 7200]:
+            self.combo_data.pop(key, None)
+        for uid in [k for k, ts in self.climax_cooldown.items() if ts < now]:
+            self.climax_cooldown.pop(uid, None)
+        for uid in [k for k, ts in self.ban_list.items() if ts < now]:
+            self.ban_list.pop(uid, None)
+        for key in [k for k, ts in self.ccb_last_time.items() if now - ts > 86400]:
+            self.ccb_counts.pop(key, None)
+            self.ccb_last_time.pop(key, None)
+
     def read_data(self):
         try:
             if os.path.exists(DATA_FILE):
-                with open(DATA_FILE, "r") as f:
-                    return json.load(f)
+                with open(DATA_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
         except Exception as e:
             logger.error(f"读取数据错误: {e}")
         return {}
 
+    @staticmethod
+    def _write_json(path: str, payload) -> None:
+        """先写临时文件再原子替换，避免写一半中断把 json 弄坏。"""
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+
     def write_data(self, data):
         try:
-            with open(DATA_FILE, "w") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            self._write_json(DATA_FILE, data)
         except Exception as e:
             logger.error(f"写入数据错误: {e}")
+
+    # ---------- 昵称缓存 ----------
+    def _load_nick_cache(self):
+        try:
+            if os.path.exists(NICK_FILE):
+                with open(NICK_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items() if v}
+        except Exception as e:
+            logger.warning(f"[ccb] 读取昵称缓存失败: {e}")
+        return {}
+
+    def _save_nick_cache(self):
+        try:
+            self._write_json(NICK_FILE, self._nick_cache)
+        except Exception as e:
+            logger.warning(f"[ccb] 写入昵称缓存失败: {e}")
+
+    def _remember_name(self, uid, name, persist=True) -> bool:
+        uid, name = str(uid or ""), str(name or "").strip()
+        if not uid or not name or name == uid:
+            return False
+        if self._nick_cache.get(uid) == name:
+            return False
+        self._nick_cache[uid] = name
+        # 多群长期运行时给缓存设个上限，超出按最早写入淘汰
+        overflow = len(self._nick_cache) - NICK_CACHE_LIMIT
+        if overflow > 0:
+            for key in list(self._nick_cache)[:overflow]:
+                del self._nick_cache[key]
+        if persist:
+            self._save_nick_cache()
+        return True
+
+    def _remember_sender(self, event) -> None:
+        """记录发指令者的昵称。官方机器人只能靠这个慢慢攒名字。"""
+        try:
+            uid = str(event.get_sender_id() or "")
+            name = str(event.get_sender_name() or "").strip()
+            if not name and hasattr(event, "get_sender_group_nickname"):
+                name = str(event.get_sender_group_nickname() or "").strip()
+            if name:
+                self._remember_name(uid, name)
+        except Exception:
+            pass
+
+    async def _fetch_onebot_nick(self, event, group_id, uid) -> str:
+        api = getattr(getattr(event, "bot", None), "api", None)
+        call = getattr(api, "call_action", None)
+        if call is None:
+            return ""
+        try:
+            uin = int(str(uid))
+        except (TypeError, ValueError):
+            return ""
+        # 群成员资料最稳；get_stranger_info 对非好友经常失败，只作兜底
+        attempts = []
+        try:
+            attempts.append(
+                ("get_group_member_info", {"group_id": int(str(group_id)), "user_id": uin, "no_cache": False})
+            )
+        except (TypeError, ValueError):
+            pass
+        attempts.append(("get_stranger_info", {"user_id": uin}))
+        for action, kwargs in attempts:
+            try:
+                info = await call(action, **kwargs)
+            except Exception:
+                continue
+            if isinstance(info, dict):
+                name = str(info.get("card") or info.get("nick") or "").strip()
+                if name:
+                    return name
+        return ""
+
+    async def _get_nick(self, event, uid, group_id=None, fallback=None) -> str:
+        """跨平台取昵称：OneBot 走接口，官方机器人走缓存，其余降级为短 id。"""
+        uid = str(uid or "")
+        if not uid:
+            return fallback or "未知"
+        cached = self._nick_cache.get(uid)
+        if cached:
+            return cached
+        name = ""
+        if is_onebot(event):
+            name = await self._fetch_onebot_nick(event, group_id, uid)
+        if not name and uid == str(event.get_sender_id() or ""):
+            name = str(event.get_sender_name() or "").strip()
+        if name:
+            self._remember_name(uid, name)
+            return name
+        return fallback or short_uid(uid)
+
+    async def _prefetch_nicks(self, event, uids, group_id=None, concurrency: int = 6) -> None:
+        """并发预取昵称。
+
+        榜单原来是逐个 await，20 个人就要等 20 个来回；这里用有限并发预热缓存，
+        让后面的渲染全部命中缓存。只对 OneBot 生效（官方机器人拿不到资料）。
+
+        group_id 可传 dict（uid -> 群号），用于跨群榜按记录所属群查资料。
+        """
+        if not is_onebot(event):
+            return
+        pending = []
+        for uid in uids:
+            uid = str(uid or "")
+            if uid and uid not in self._nick_cache and uid not in pending:
+                pending.append(uid)
+        if not pending:
+            return
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def one(uid: str):
+            gid = group_id.get(uid) if isinstance(group_id, dict) else group_id
+            async with sem:
+                await self._get_nick(event, uid, gid)
+
+        await asyncio.gather(*(one(u) for u in pending), return_exceptions=True)
+
+    def _resolve_target(self, event, self_id, default):
+        """解析被 @ 的人：优先 At 组件；官方机器人的 @ 可能只是纯文本标记。"""
+        try:
+            for seg in event.get_messages():
+                if isinstance(seg, Comp.At):
+                    uid = str(getattr(seg, "qq", "") or "")
+                    if uid and uid != self_id:
+                        return uid
+        except Exception:
+            pass
+        texts = []
+        try:
+            for seg in event.get_messages():
+                text = getattr(seg, "text", None)
+                if text:
+                    texts.append(str(text))
+            texts.append(event.get_message_str() or "")
+        except Exception:
+            pass
+        for text in texts:
+            for match in re.finditer(r'<qqbot-at-user\s+id=["\']([^"\']+)["\']', text):
+                uid = match.group(1)
+                if uid and uid != self_id:
+                    return uid
+        return default
+
+    def _at(self, event, uid):
+        """@ 组件：OneBot / 官方群聊用真 at，官方私聊与其他平台退回纯文本。"""
+        uid = str(uid)
+        if is_qq_official(event) and not str(event.get_group_id() or ""):
+            return Comp.Plain(f"@{self._nick_cache.get(uid, short_uid(uid))} ")
+        if get_platform(event) in ONEBOT_PLATFORM_NAMES or is_qq_official(event):
+            return Comp.At(qq=uid)
+        return Comp.Plain(f"@{self._nick_cache.get(uid, short_uid(uid))} ")
+
+    def _avatar_components(self, event, uid):
+        """头像组件。官方机器人拿不到 QQ 号头像，只有发送者本人带 avatar 字段。"""
+        uid = str(uid or "")
+        if is_onebot(event) and uid.isdigit():
+            return [Comp.Image.fromURL(get_avatar(uid))]
+        if is_qq_official(event) and uid == str(event.get_sender_id() or ""):
+            try:
+                url = event.get_extra("sender_avatar")
+                if url:
+                    return [Comp.Image.fromURL(str(url))]
+            except Exception:
+                pass
+        return []
+
+    # ---------- 群开关持久化 ----------
+    def _load_meta(self) -> None:
+        meta = self.read_data().get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        self._disabled_groups = {str(g) for g in (meta.get("disabled_groups") or []) if str(g)}
+
+    def _save_meta(self) -> None:
+        data = self.read_data()
+        meta = data.get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["disabled_groups"] = sorted(self._disabled_groups)
+        data["_meta"] = meta
+        self.write_data(data)
+
+    @staticmethod
+    def _group_key(event) -> str:
+        """群号；私聊时用 private:<id>，避免所有私聊数据混在一个 key 里。"""
+        gid = str(event.get_group_id() or "")
+        if gid:
+            return gid
+        sid = str(event.get_sender_id() or "")
+        return f"private:{sid}" if sid else "unknown"
 
     # 记录日志
     def append_log(self, group_id: str, executor_id: str, target_id: str, duration: float, vol: float):
@@ -115,9 +544,8 @@ class ccb(Star):
             }
             logs.append(entry)
 
-            # 写回
-            with open(LOG_FILE, 'w', encoding='utf-8') as lf:
-                json.dump(logs, lf, ensure_ascii=False, indent=2)
+            # 写回（原子替换）
+            self._write_json(LOG_FILE, logs)
         except Exception as e:
             logger.error(f"append_log 失败: {e}")
 
@@ -127,9 +555,8 @@ class ccb(Star):
         ccb，顾名思义，用来ccb
         用法： ccb [@]
         """
-        import time, random
-
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         send_id = str(event.get_sender_id())
         self_id = str(event.get_self_id())
         actor_id = send_id
@@ -159,25 +586,17 @@ class ccb(Star):
         yw_prob = self._calc_yw_prob(current_count)
 
         # 掷骰子判定养胃
-        import random as _rand
-        if _rand.random() < yw_prob:
+        if random.random() < yw_prob:
             self.ban_list[actor_id] = now + self.ban_duration
             self.ccb_counts[actor_id] = 0  # 养胃后重置
             yield event.plain_result(f"💥 你的牛牛在第{current_count + 1}次ccb后炸膛了！养胃{self.ban_duration // 60}分钟（概率{yw_prob:.0%}）")
             return
 
         # 找到 @ 的目标，否则默认自己
-        target_user_id = next(
-            (str(seg.qq) for seg in event.get_messages()
-             if isinstance(seg, Comp.At) and str(seg.qq) != self_id),
-            send_id
-        )
+        target_user_id = self._resolve_target(event, self_id, send_id)
 
         if target_user_id in self.white_list:
-            stranger_info = await event.bot.api.call_action(
-                'get_stranger_info', user_id=target_user_id
-            )
-            nickname = stranger_info.get("nick", target_user_id)
+            nickname = await self._get_nick(event, target_user_id, group_id)
             yield event.plain_result(f"{nickname} 是受保护的用户，不能 ccb")
             return
 
@@ -206,9 +625,10 @@ class ccb(Star):
             yield event.plain_result(random.choice(climax_msgs))
             return
 
-        # 调用核心ccb逻辑
-        async for result in self._ccb_core(event, group_id, send_id, self_id, actor_id, target_user_id, now, forced_ccb):
-            yield result
+        # 调用核心ccb逻辑（加锁串行，避免并发读改写导致丢数据）
+        async with self._lock:
+            async for result in self._ccb_core(event, group_id, send_id, self_id, actor_id, target_user_id, now, forced_ccb):
+                yield result
 
     @filter.command("ccbswitch")
     async def ccb_switch(self, event: AstrMessageEvent):
@@ -216,24 +636,39 @@ class ccb(Star):
         开关某个群的ccb权限，需要管理员权限
         用法： ccbswitch on/off
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         args = event.get_message_str().strip().split()
         if len(args) < 2:
             yield event.plain_result(f"用法：ccbswitch on/off  |  当前状态：{'已禁用' if group_id in self._disabled_groups else '已开启'}喵～")
             return
-        
+
+        # 官方机器人常常拿不到群角色，额外支持 admin_ids 兜底
+        sender_id = str(event.get_sender_id() or "")
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:
+            is_admin = False
+        if not is_admin and sender_id not in self.admin_ids:
+            yield event.plain_result("只有管理员才能开关本群的 ccb 喵～")
+            return
+
         action = args[1].lower()
         if action == "off":
             if group_id in self._disabled_groups:
                 yield event.plain_result("本群已经禁用ccb了喵……")
             else:
                 self._disabled_groups.add(group_id)
+                async with self._lock:
+                    self._save_meta()
                 yield event.plain_result("本群ccb已关闭喵，想开了再叫我～ &&sigh&&")
         elif action == "on":
             if group_id not in self._disabled_groups:
                 yield event.plain_result("本群ccb本来就是开启的喵～")
             else:
                 self._disabled_groups.discard(group_id)
+                async with self._lock:
+                    self._save_meta()
                 yield event.plain_result("本群ccb已重新开启喵，尽情玩耍吧 &&happy&&")
         else:
             yield event.plain_result("参数错误喵，用 on 或 off 啦～")
@@ -244,9 +679,8 @@ class ccb(Star):
         强制ccb，100%触发绝顶+长文案
         用法： qzccb [@]
         """
-        import time, random
-
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         send_id = str(event.get_sender_id())
         self_id = str(event.get_self_id())
         actor_id = send_id
@@ -276,25 +710,17 @@ class ccb(Star):
         yw_prob = self._calc_yw_prob(current_count)
 
         # 掷骰子判定养胃
-        import random as _rand
-        if _rand.random() < yw_prob:
+        if random.random() < yw_prob:
             self.ban_list[actor_id] = now + self.ban_duration
             self.ccb_counts[actor_id] = 0  # 养胃后重置
             yield event.plain_result(f"💥 强制ccb在第{current_count + 1}次后炸膛了！养胃{self.ban_duration // 60}分钟（概率{yw_prob:.0%}）")
             return
 
         # 找到 @ 的目标
-        target_user_id = next(
-            (str(seg.qq) for seg in event.get_messages()
-             if isinstance(seg, Comp.At) and str(seg.qq) != self_id),
-            send_id
-        )
+        target_user_id = self._resolve_target(event, self_id, send_id)
 
         if target_user_id in self.white_list:
-            stranger_info = await event.bot.api.call_action(
-                'get_stranger_info', user_id=target_user_id
-            )
-            nickname = stranger_info.get("nick", target_user_id)
+            nickname = await self._get_nick(event, target_user_id, group_id)
             yield event.plain_result(f"{nickname} 是受保护的用户，不能 ccb")
             return
 
@@ -304,7 +730,7 @@ class ccb(Star):
 
         # ====== 发送强制ccb前缀 ======
         yield event.chain_result([
-            Comp.At(qq=actor_id),
+            self._at(event, actor_id),
             Comp.Plain(random.choice([
                 " ♡ 强制指令已受理……♡ 用这个指令的话，可就要做好觉悟了……♡ 不管对方是谁，都会彻底招待到底哦……",
                 " ♡ 强制模式启动……♡ 让你见识一下，被送到顶点的人会露出什么样的表情吧……",
@@ -319,21 +745,20 @@ class ccb(Star):
             ]))
         ])
 
-        # 调用核心ccb逻辑（强制模式）
-        async for result in self._ccb_core(event, group_id, send_id, self_id, actor_id, target_user_id, now, forced_ccb=True):
-            yield result
+        # 调用核心ccb逻辑（强制模式，同样加锁）
+        async with self._lock:
+            async for result in self._ccb_core(event, group_id, send_id, self_id, actor_id, target_user_id, now, forced_ccb=True):
+                yield result
 
     async def _ccb_core(self, event, group_id, send_id, self_id, actor_id, target_user_id, now, forced_ccb):
         """ccb核心逻辑：挣脱→连击→概率→ccb→绝顶→保存"""
-        import time, random
-
+        self._gc_state(now)
         # ====== 挣脱事件判定 ======
         struggle_key = f"{actor_id}:{target_user_id}"
         struggle_revenge = False
 
-        # 特殊用户 743901524 的专属挣脱机制
-        SPECIAL_USER = "743901524"
-        if target_user_id == SPECIAL_USER:
+        # 特殊用户的专属挣脱机制（可用 special_users 配置）
+        if target_user_id in self.special_users:
             sc = self.special_struggle_count.get(struggle_key, 0) + 1
             self.special_struggle_count[struggle_key] = sc
 
@@ -358,11 +783,11 @@ class ccb(Star):
             # 挣脱成功，ccb失败
             self.struggle_fails[struggle_key] = True
             yield event.chain_result([
-                Comp.At(qq=actor_id),
+                self._at(event, actor_id),
                 Comp.Plain("，没能顺利得手呢……"),
-                Comp.At(qq=target_user_id),
+                self._at(event, target_user_id),
                 Comp.Plain(" 轻轻躲开了"),
-                Comp.At(qq=actor_id),
+                self._at(event, actor_id),
                 Comp.Plain(" 的攻势，微微侧过头，嘴角带着一丝狡黠的笑意——「还差得远呢」")
             ])
             return
@@ -383,8 +808,8 @@ class ccb(Star):
         self.combo_data[combo_key] = {"count": combo_count, "time": now}
 
         # 根据连击调整绝顶概率
-        # 特殊用户：竹鼠HoYo(743901524) 初始概率更高
-        if target_user_id == "743901524":
+        # 特殊用户初始概率更高
+        if target_user_id in self.special_users:
             if combo_count >= 7:
                 climax_prob = 1.0
             elif combo_count >= 5:
@@ -419,7 +844,6 @@ class ccb(Star):
         if random.random() < prob:
             V = round(V * 2, 2)
             crit = True
-        pic = get_avatar(target_user_id)
 
         all_data = self.read_data()
         group_data = all_data.get(group_id, [])
@@ -430,16 +854,6 @@ class ccb(Star):
             try:
                 for item in group_data:
                     if item.get(a1) == target_user_id:
-                        # 获取昵称
-                        nickname = target_user_id
-                        if event.get_platform_name() == "aiocqhttp":
-                            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import                                 AiocqhttpMessageEvent
-                            assert isinstance(event, AiocqhttpMessageEvent)
-                            stranger_info = await event.bot.api.call_action(
-                                'get_stranger_info', user_id=target_user_id
-                            )
-                            nickname = stranger_info.get("nick", nickname)
-
                         # 更新 num / vol / ccb_by
                         item[a2] = int(item.get(a2, 0)) + 1
                         item[a3] = round(float(item.get(a3, 0)) + V, 2)
@@ -488,87 +902,39 @@ class ccb(Star):
 
                         if crit:
                             # 连击文案
-                            combo_msg = ""
-                            if combo_count >= 7:
-                                combo_msg = random.choice([
-                                    f"♡ ♡ ♡ 第{combo_count}连……分不清现实与梦境的边界了……♡ 整个人都被你的温度填满……意识在甘美的漩涡中融化……已经……回不去了……♡ ♡ ♡",
-                                    f"♡ ♡ ♡ 第{combo_count}连……♡ 灵魂都被你抽走了……身体不再属于自己……每一次冲击都让脚尖绷直、眼前发白……♡ ♡ ♡ 已经……彻底是你的形状了……",
-                                    f"♡ ♡ ♡ 第{combo_count}连了……♡ 全身的每一寸都记住了你的节奏……♡ 感觉快要坏掉了……但是停不下来……♡ ♡ ♡ 继续……把我弄坏也可以的……请继续……♡",
-                                    f"♡ ♡ ♡ 第{combo_count}连……♡ 视野在破碎重组……♡ 每一次都被贯穿得更深……身体变得好奇怪……♡ ♡ ♡ 我已经……分不清哪里是界限了……好舒服……♡",
-                                    f"♡ ♡ ♡ 第{combo_count}次了……♡ 脑子里全是白色的泡泡……♡ 被反复送上去又拉回来……♡ ♡ ♡ 我已经……不再是原来的我了……是你的人偶……是你的东西……♡",
-                                ])
-                            elif combo_count >= 5:
-                                combo_msg = random.choice([
-                                    f"♡ ♡ 第{combo_count}连……脑海里只剩下你的触感……♡ 身体擅自记住了节奏……明明应该抗拒的……却不由自主地迎合上去……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连了……♡ 身体深处有什么东西在悄悄改变……♡ 每一下都带起一阵酥麻……我已经……开始期待下一次了……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连……♡ 耳朵好热……心跳好吵……♡ 明明应该累了的……身体却越发敏感……♡ 再这样下去真的会坏掉的……但是……不想停下……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连持续中……♡ 腰在发抖……呼吸变得好浅……♡ 每一次冲击都让视线模糊一点……♡ 好舒服……脑袋变得轻飘飘的……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}了……♡ 连思考都变得困难……♡ 只知道你的温度和你的存在……♡ 身体已经自作主张地开始回应了……真丢人……但是又很幸福……♡ ♡",
-                                ])
-                            elif combo_count >= 3:
-                                combo_msg = random.choice([
-                                    f"♡ 第{combo_count}次了……身体微微颤抖着……♡ 被反复送到边缘又拉回来……好舒服……脑袋变得好奇怪……♡",
-                                    f"♡ 第{combo_count}次……♡ 热度在身体里堆积……♡ 每一次都让呼吸变得更急促一点……♡ 意识开始变得朦朦胧胧……好舒服……",
-                                    f"♡ 第{combo_count}次了喵……♡ 身体开始记住你的节奏了……♡ 连膝盖都在轻轻打颤……♡ 但是……还想要更多……♡",
-                                    f"♡ 第{combo_count}次……♡ 被连续ccb到意识开始模糊……♡ 身体酥酥麻麻的……好像泡在温暖的水里一样……♡ 好安心……好舒服……",
-                                    f"♡ 第{combo_count}次了……♡ 尾椎骨传来一阵阵酥麻……♡ 明明才刚结束……身体深处又开始期待了……♡ 好奇怪……但是不想停下来……♡",
-                                ])
+                            combo_msg = self._combo_text(combo_count)
                             chain = [
                                 Comp.Plain(combo_msg),
-                                Comp.At(qq=send_id),
+                                self._at(event, send_id),
                                 Comp.Plain(" 和 "),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"发生了{duration}min长的ccb行为，"),
-                                Comp.At(qq=send_id),
+                                self._at(event, send_id),
                                 Comp.Plain("向"),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"注入了 💥 暴击！{V:.2f}ml的生命因子"),
-                                Comp.Image.fromURL(pic),
+                                *self._avatar_components(event, target_user_id),
                                 Comp.Plain(f"这是"),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"的第{item[a2]}次，请好好爱惜 ta 喵")
                             ]
                         else:
                             # 发送结果
                             # 连击文案
-                            combo_msg = ""
-                            if combo_count >= 7:
-                                combo_msg = random.choice([
-                                    f"♡ ♡ ♡ 第{combo_count}连……分不清现实与梦境的边界了……♡ 整个人都被你的温度填满……意识在甘美的漩涡中融化……已经……回不去了……♡ ♡ ♡",
-                                    f"♡ ♡ ♡ 第{combo_count}连……♡ 灵魂都被你抽走了……身体不再属于自己……每一次冲击都让脚尖绷直、眼前发白……♡ ♡ ♡ 已经……彻底是你的形状了……",
-                                    f"♡ ♡ ♡ 第{combo_count}连了……♡ 全身的每一寸都记住了你的节奏……♡ 感觉快要坏掉了……但是停不下来……♡ ♡ ♡ 继续……把我弄坏也可以的……请继续……♡",
-                                    f"♡ ♡ ♡ 第{combo_count}连……♡ 视野在破碎重组……♡ 每一次都被贯穿得更深……身体变得好奇怪……♡ ♡ ♡ 我已经……分不清哪里是界限了……好舒服……♡",
-                                    f"♡ ♡ ♡ 第{combo_count}次了……♡ 脑子里全是白色的泡泡……♡ 被反复送上去又拉回来……♡ ♡ ♡ 我已经……不再是原来的我了……是你的人偶……是你的东西……♡",
-                                ])
-                            elif combo_count >= 5:
-                                combo_msg = random.choice([
-                                    f"♡ ♡ 第{combo_count}连……脑海里只剩下你的触感……♡ 身体擅自记住了节奏……明明应该抗拒的……却不由自主地迎合上去……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连了……♡ 身体深处有什么东西在悄悄改变……♡ 每一下都带起一阵酥麻……我已经……开始期待下一次了……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连……♡ 耳朵好热……心跳好吵……♡ 明明应该累了的……身体却越发敏感……♡ 再这样下去真的会坏掉的……但是……不想停下……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}连持续中……♡ 腰在发抖……呼吸变得好浅……♡ 每一次冲击都让视线模糊一点……♡ 好舒服……脑袋变得轻飘飘的……♡ ♡",
-                                    f"♡ ♡ 第{combo_count}了……♡ 连思考都变得困难……♡ 只知道你的温度和你的存在……♡ 身体已经自作主张地开始回应了……真丢人……但是又很幸福……♡ ♡",
-                                ])
-                            elif combo_count >= 3:
-                                combo_msg = random.choice([
-                                    f"♡ 第{combo_count}次了……身体微微颤抖着……♡ 被反复送到边缘又拉回来……好舒服……脑袋变得好奇怪……♡",
-                                    f"♡ 第{combo_count}次……♡ 热度在身体里堆积……♡ 每一次都让呼吸变得更急促一点……♡ 意识开始变得朦朦胧胧……好舒服……",
-                                    f"♡ 第{combo_count}次了喵……♡ 身体开始记住你的节奏了……♡ 连膝盖都在轻轻打颤……♡ 但是……还想要更多……♡",
-                                    f"♡ 第{combo_count}次……♡ 被连续ccb到意识开始模糊……♡ 身体酥酥麻麻的……好像泡在温暖的水里一样……♡ 好安心……好舒服……",
-                                    f"♡ 第{combo_count}次了……♡ 尾椎骨传来一阵阵酥麻……♡ 明明才刚结束……身体深处又开始期待了……♡ 好奇怪……但是不想停下来……♡",
-                                ])
+                            combo_msg = self._combo_text(combo_count)
                             chain = [
                                 Comp.Plain(combo_msg),
-                                Comp.At(qq=send_id),
+                                self._at(event, send_id),
                                 Comp.Plain(" 和 "),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"发生了{duration}min长的ccb行为，"),
-                                Comp.At(qq=send_id),
+                                self._at(event, send_id),
                                 Comp.Plain("向"),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"注入了{V:.2f}ml的生命因子"),
-                                Comp.Image.fromURL(pic),
+                                *self._avatar_components(event, target_user_id),
                                 Comp.Plain(f"这是"),
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f"的第{item[a2]}次，请好好爱惜 ta 喵")
                             ]
                         yield event.chain_result(chain)
@@ -602,10 +968,10 @@ class ccb(Star):
                                     f"♡ 呜……♡ 绝顶了……♡ 身体变得好奇怪……♡ 明明想忍住但还是被你弄到去了……♡ 太舒服了喵……",
                                 ]
                             item[a6] = int(item.get(a6, 0)) + 1
-                            cooldown = 900 if target_user_id == "743901524" else 1800
+                            cooldown = 900 if target_user_id in self.special_users else 1800
                             self.climax_cooldown[target_user_id] = now + cooldown
                             yield event.chain_result([
-                                Comp.At(qq=target_user_id),
+                                self._at(event, target_user_id),
                                 Comp.Plain(f" {random.choice(climax_msgs)}")
                             ])
 
@@ -624,7 +990,7 @@ class ccb(Star):
                         new_achs = self._check_achievements(all_data, send_id, combo_count, struggle_revenge, group_id)
                         for a in new_achs:
                             yield event.chain_result([
-                                Comp.At(qq=send_id),
+                                self._at(event, send_id),
                                 Comp.Plain(f" 🎉 解锁成就【{a['icon']} {a['name']}】！{a['desc']}")
                             ])
                         if new_achs:
@@ -637,61 +1003,29 @@ class ccb(Star):
 
                         return
             except Exception as e:
-                logger.error(f"报错: {e}")
-                yield event.plain_result("对方拒绝了和你ccb")
+                # 真正的内部错误要留堆栈，别伪装成“对方拒绝”导致线上没法排查
+                logger.error(f"[ccb] 处理 ccb 失败: {e}", exc_info=True)
+                yield event.plain_result("ccb 处理出了点问题喵……管理员看一下日志吧")
                 return
 
         else:
             # 新记录
             try:
-                nickname = target_user_id
-                if event.get_platform_name() == "aiocqhttp":
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    assert isinstance(event, AiocqhttpMessageEvent)
-                    stranger_info = await event.bot.api.call_action(
-                        'get_stranger_info', user_id=target_user_id
-                    )
-                    nickname = stranger_info.get("nick", nickname)
-
                 # 连击文案
-                combo_msg = ""
-                if combo_count >= 7:
-                    combo_msg = random.choice([
-                        f"♡ ♡ ♡ 第{combo_count}连……分不清现实与梦境的边界了……♡ 整个人都被你的温度填满……意识在甘美的漩涡中融化……已经……回不去了……♡ ♡ ♡",
-                        f"♡ ♡ ♡ 第{combo_count}连……♡ 灵魂都被你抽走了……身体不再属于自己……每一次冲击都让脚尖绷直、眼前发白……♡ ♡ ♡ 已经……彻底是你的形状了……",
-                        f"♡ ♡ ♡ 第{combo_count}连了……♡ 全身的每一寸都记住了你的节奏……♡ 感觉快要坏掉了……但是停不下来……♡ ♡ ♡ 继续……把我弄坏也可以的……请继续……♡",
-                        f"♡ ♡ ♡ 第{combo_count}连……♡ 视野在破碎重组……♡ 每一次都被贯穿得更深……身体变得好奇怪……♡ ♡ ♡ 我已经……分不清哪里是界限了……好舒服……♡",
-                        f"♡ ♡ ♡ 第{combo_count}次了……♡ 脑子里全是白色的泡泡……♡ 被反复送上去又拉回来……♡ ♡ ♡ 我已经……不再是原来的我了……是你的人偶……是你的东西……♡",
-                    ])
-                elif combo_count >= 5:
-                    combo_msg = random.choice([
-                        f"♡ ♡ 第{combo_count}连……脑海里只剩下你的触感……♡ 身体擅自记住了节奏……明明应该抗拒的……却不由自主地迎合上去……♡ ♡",
-                        f"♡ ♡ 第{combo_count}连了……♡ 身体深处有什么东西在悄悄改变……♡ 每一下都带起一阵酥麻……我已经……开始期待下一次了……♡ ♡",
-                        f"♡ ♡ 第{combo_count}连……♡ 耳朵好热……心跳好吵……♡ 明明应该累了的……身体却越发敏感……♡ 再这样下去真的会坏掉的……但是……不想停下……♡ ♡",
-                        f"♡ ♡ 第{combo_count}连持续中……♡ 腰在发抖……呼吸变得好浅……♡ 每一次冲击都让视线模糊一点……♡ 好舒服……脑袋变得轻飘飘的……♡ ♡",
-                        f"♡ ♡ 第{combo_count}了……♡ 连思考都变得困难……♡ 只知道你的温度和你的存在……♡ 身体已经自作主张地开始回应了……真丢人……但是又很幸福……♡ ♡",
-                    ])
-                elif combo_count >= 3:
-                    combo_msg = random.choice([
-                        f"♡ 第{combo_count}次了……身体微微颤抖着……♡ 被反复送到边缘又拉回来……好舒服……脑袋变得好奇怪……♡",
-                        f"♡ 第{combo_count}次……♡ 热度在身体里堆积……♡ 每一次都让呼吸变得更急促一点……♡ 意识开始变得朦朦胧胧……好舒服……",
-                        f"♡ 第{combo_count}次了喵……♡ 身体开始记住你的节奏了……♡ 连膝盖都在轻轻打颤……♡ 但是……还想要更多……♡",
-                        f"♡ 第{combo_count}次……♡ 被连续ccb到意识开始模糊……♡ 身体酥酥麻麻的……好像泡在温暖的水里一样……♡ 好安心……好舒服……",
-                        f"♡ 第{combo_count}次了……♡ 尾椎骨传来一阵阵酥麻……♡ 明明才刚结束……身体深处又开始期待了……♡ 好奇怪……但是不想停下来……♡",
-                    ])
+                combo_msg = self._combo_text(combo_count)
                 chain = [
                     Comp.Plain(combo_msg),
-                    Comp.At(qq=send_id),
+                    self._at(event, send_id),
                     Comp.Plain(" 和 "),
-                    Comp.At(qq=target_user_id),
+                    self._at(event, target_user_id),
                     Comp.Plain(f"发生了{duration}min长的ccb行为，"),
-                    Comp.At(qq=send_id),
+                    self._at(event, send_id),
                     Comp.Plain("向"),
-                    Comp.At(qq=target_user_id),
+                    self._at(event, target_user_id),
                     Comp.Plain(f"注入了{V:.2f}ml的生命因子"),
-                    Comp.Image.fromURL(pic),
+                    *self._avatar_components(event, target_user_id),
                     Comp.Plain(f"这是"),
-                    Comp.At(qq=target_user_id),
+                    self._at(event, target_user_id),
                     Comp.Plain("的初体验，请好好爱惜 ta 喵")
                 ]
                 yield event.chain_result(chain)
@@ -726,10 +1060,10 @@ class ccb(Star):
                             f"♡ 嗯啊……♡ 绝顶了……♡ 初体验的感觉……这辈子都会记得的……♡ 你的温度……你的气息……♡ 全部都刻进身体里了……♡",
                         ]
                     climax_hit = True
-                    cooldown = 900 if target_user_id == "743901524" else 1800
+                    cooldown = 900 if target_user_id in self.special_users else 1800
                     self.climax_cooldown[target_user_id] = now + cooldown
                     yield event.chain_result([
-                        Comp.At(qq=target_user_id),
+                        self._at(event, target_user_id),
                         Comp.Plain(f" {random.choice(climax_msgs)}")
                     ])
 
@@ -750,7 +1084,7 @@ class ccb(Star):
                 new_achs = self._check_achievements(all_data, send_id, combo_count, struggle_revenge, group_id)
                 for a in new_achs:
                     yield event.chain_result([
-                        Comp.At(qq=send_id),
+                        self._at(event, send_id),
                         Comp.Plain(f" 🎉 解锁成就【{a['icon']} {a['name']}】！{a['desc']}")
                     ])
                 if new_achs:
@@ -770,8 +1104,9 @@ class ccb(Star):
 
                 return
             except Exception as e:
-                logger.error(f"报错: {e}")
-                yield event.plain_result("对方拒绝了和你ccb")
+                # 真正的内部错误要留堆栈，别伪装成“对方拒绝”导致线上没法排查
+                logger.error(f"[ccb] 处理 ccb 失败: {e}", exc_info=True)
+                yield event.plain_result("ccb 处理出了点问题喵……管理员看一下日志吧")
                 return
 
     @filter.command("ccbtop")
@@ -779,24 +1114,19 @@ class ccb(Star):
         """
         按次数排行
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         group_data = self.read_data().get(group_id, [])
         if not group_data:
             yield event.plain_result("当前群暂无ccb记录。")
             return
 
         top5 = sorted(group_data, key=lambda x: int(x.get(a2, 0)), reverse=True)[:5]
+        await self._prefetch_nicks(event, [r.get(a1) for r in top5], group_id)
         msg = "被ccb排行榜 TOP5：\n"
         for i, r in enumerate(top5, 1):
             uid = r[a1]
-            nick = uid
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    stranger_info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                    nick = stranger_info.get("nick", nick)
-                except:
-                    pass
+            nick = await self._get_nick(event, uid, group_id)
             msg += f"{i}. {nick} - 次数：{r[a2]}\n"
         yield event.plain_result(msg)
 
@@ -806,10 +1136,11 @@ class ccb(Star):
         生成ccb全服统计报告图片
         用法：ccbreport
         """
-        from PIL import Image, ImageDraw, ImageFont
-        import os, json
-        
-        group_id = str(event.get_group_id())
+        from PIL import Image, ImageDraw
+        import datetime
+
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         all_data = self.read_data()
         group_data = all_data.get(group_id, [])
         
@@ -817,21 +1148,13 @@ class ccb(Star):
             yield event.plain_result("本群暂无ccb记录喵～")
             return
         
-        # 昵称映射
+        # 昵称映射（先并发预热，避免逐个 await 卡住）
         nick_map = {}
-        if event.get_platform_name() == "aiocqhttp":
-            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-            for r in group_data:
-                uid = r.get(a1, "")
-                if uid not in nick_map:
-                    try:
-                        info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                        nick_map[uid] = info.get("nick", uid)
-                    except:
-                        nick_map[uid] = uid
-        else:
-            for r in group_data:
-                nick_map[r.get(a1, "")] = r.get(a1, "")
+        await self._prefetch_nicks(event, [r.get(a1) for r in group_data], group_id, concurrency=8)
+        for r in group_data:
+            uid = r.get(a1, "")
+            if uid and uid not in nick_map:
+                nick_map[uid] = await self._get_nick(event, uid, group_id)
         
         def get_name(uid):
             return nick_map.get(uid, uid)
@@ -845,6 +1168,12 @@ class ccb(Star):
                 if info.get("first"):
                     first_cnt[aid] = first_cnt.get(aid, 0) + 1
         
+        # 出手者昵称补全（主动出击 / 海王值榜需要）
+        await self._prefetch_nicks(event, list(active), group_id)
+        for uid in active:
+            if uid not in nick_map:
+                nick_map[uid] = await self._get_nick(event, uid, group_id)
+
         total_users = len(group_data)
         total_ccb = sum(r.get(a2, 0) for r in group_data)
         total_vol = sum(r.get(a3, 0) for r in group_data)
@@ -854,21 +1183,18 @@ class ccb(Star):
         W, H = 1000, 1800
         img = Image.new("RGB", (W, H), (245, 245, 250))
         draw = ImageDraw.Draw(img)
-        fp = "/tmp/wqy-microhei.ttc"
-        
-        F_TITLE = ImageFont.truetype(fp, 30)
-        F_SEC = ImageFont.truetype(fp, 20)
-        F_NUM = ImageFont.truetype(fp, 22)
-        F_NAME = ImageFont.truetype(fp, 17)
-        F_VAL = ImageFont.truetype(fp, 18)
-        F_SM = ImageFont.truetype(fp, 14)
-        F_XS = ImageFont.truetype(fp, 12)
+        F_TITLE = load_font(30)
+        F_SEC = load_font(20)
+        F_NUM = load_font(22)
+        F_NAME = load_font(17)
+        F_VAL = load_font(18)
+        F_SM = load_font(14)
+        F_XS = load_font(12)
         
         # Header
         draw.rounded_rectangle([(20,20),(W-20,110)], radius=16, fill=(40,60,120))
         draw.text((50, 38), "ccb+ 全服统计报告", fill=(255,215,80), font=F_TITLE)
-        draw.text((50, 78), "VRChat 综合数据  |  ccb+ v1.1.4", fill=(180,200,230), font=F_SM)
-        import datetime
+        draw.text((50, 78), "群内综合数据  |  ccb super v1.2.0", fill=(180,200,230), font=F_SM)
         draw.text((W-220, 80), datetime.datetime.now().strftime("%Y/%m/%d %H:%M"), fill=(150,170,210), font=F_XS)
         
         # 总览卡片
@@ -919,7 +1245,7 @@ class ccb(Star):
                 bar_e = x + w - tw - 22
                 bw = bar_e - bar_s
                 if bw > 30:
-                    ratio = val / max_v
+                    ratio = val / max_v if max_v else 0
                     filled = max(4, int(bw * ratio))
                     draw.rounded_rectangle([(bar_s,y+14),(bar_e,y+28)], radius=6, fill=(220,220,230))
                     draw.rounded_rectangle([(bar_s,y+14),(bar_s+filled,y+28)], radius=6, fill=color)
@@ -951,11 +1277,12 @@ class ccb(Star):
         box_y = fy + 8
         draw.rounded_rectangle([(40,box_y),(W-40,box_y+50)], radius=10, fill=(40,60,120), outline=(40,60,120), width=2)
         draw.text((60, box_y+10), "📋 指令提示", fill=(255,255,255), font=F_SM)
-        draw.text((60, box_y+28), "ccbreport(本群统计)   |   ccbglobal(全局统计)(跨群统计)   |   hail   |   xnn   |   ccbchieve   |   ccbtoday", fill=(200,210,240), font=F_XS)
+        draw.text((60, box_y+28), "ccbtop | ccbvol | ccbmax | ccbclimax | ccbinfo | xnn | ccbachieve | ccbtoday", fill=(200,210,240), font=F_XS)
         fy = box_y + 50
         
-        import tempfile
-        save_path = os.path.join(tempfile.gettempdir(), "ccb_report.png")
+        cleanup_old_reports()
+        save_path = os.path.join(tempfile.gettempdir(), f"ccb_report_{time.time_ns()}.png")
+        img = img.crop((0, 0, W, min(H, fy + 40)))  # 按内容裁掉底部空白
         img.save(save_path)
         
         yield event.chain_result([
@@ -968,9 +1295,9 @@ class ccb(Star):
         生成跨群全局ccb统计报告
         用法：ccbglobal
         """
-        from PIL import Image, ImageDraw, ImageFont
-        import os, json, datetime
-        
+        from PIL import Image, ImageDraw
+        import datetime
+
         all_data = self.read_data()
         
         # 合并所有群的数据
@@ -1008,20 +1335,21 @@ class ccb(Star):
             yield event.plain_result("暂无全局ccb记录喵～")
             return
         
-        # 昵称映射
+        # 昵称映射（全局榜按记录所属群查成员资料）
         nick_map = {}
-        if event.get_platform_name() == "aiocqhttp":
-            for r in group_data:
-                uid = r.get(a1, "")
-                if uid not in nick_map:
-                    try:
-                        info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                        nick_map[uid] = info.get("nick", uid)
-                    except:
-                        nick_map[uid] = uid
-        else:
-            for r in group_data:
-                nick_map[r.get(a1, "")] = r.get(a1, "")
+        gid_by_uid = {}
+        for r in group_data:
+            uid = r.get(a1, "")
+            if uid and uid not in gid_by_uid:
+                groups = r.get("groups")
+                gid_by_uid[uid] = next(iter(groups), None) if groups else None
+        await self._prefetch_nicks(event, list(gid_by_uid), gid_by_uid, concurrency=8)
+        for r in group_data:
+            uid = r.get(a1, "")
+            if uid and uid not in nick_map:
+                groups = r.get("groups")
+                gid = next(iter(groups), None) if groups else None
+                nick_map[uid] = await self._get_nick(event, uid, gid)
         
         def get_name(uid):
             return nick_map.get(uid, uid)
@@ -1035,6 +1363,12 @@ class ccb(Star):
                 if info.get("first"):
                     first_cnt[aid] = first_cnt.get(aid, 0) + 1
         
+        # 出手者昵称补全（主动出击 / 海王值榜需要）
+        await self._prefetch_nicks(event, list(active), gid_by_uid, concurrency=8)
+        for uid in active:
+            if uid not in nick_map:
+                nick_map[uid] = await self._get_nick(event, uid, gid_by_uid.get(uid))
+
         total_users = len(group_data)
         total_ccb = sum(r.get(a2, 0) for r in group_data)
         total_vol = sum(r.get(a3, 0) for r in group_data)
@@ -1045,15 +1379,13 @@ class ccb(Star):
         W, H = 1000, 1800
         img = Image.new("RGB", (W, H), (245, 245, 250))
         draw = ImageDraw.Draw(img)
-        fp = "/tmp/wqy-microhei.ttc"
-        
-        F_TITLE = ImageFont.truetype(fp, 30)
-        F_SEC = ImageFont.truetype(fp, 20)
-        F_NUM = ImageFont.truetype(fp, 22)
-        F_NAME = ImageFont.truetype(fp, 17)
-        F_VAL = ImageFont.truetype(fp, 18)
-        F_SM = ImageFont.truetype(fp, 14)
-        F_XS = ImageFont.truetype(fp, 12)
+        F_TITLE = load_font(30)
+        F_SEC = load_font(20)
+        F_NUM = load_font(22)
+        F_NAME = load_font(17)
+        F_VAL = load_font(18)
+        F_SM = load_font(14)
+        F_XS = load_font(12)
         
         # Header
         draw.rounded_rectangle([(20,20),(W-20,110)], radius=16, fill=(180,50,80))
@@ -1111,7 +1443,7 @@ class ccb(Star):
                 bar_e = x + w - tw - 22
                 bw = bar_e - bar_s
                 if bw > 30:
-                    ratio = val / max_v
+                    ratio = val / max_v if max_v else 0
                     filled = max(4, int(bw * ratio))
                     draw.rounded_rectangle([(bar_s,y+14),(bar_e,y+28)], radius=6, fill=(220,220,230))
                     draw.rounded_rectangle([(bar_s,y+14),(bar_s+filled,y+28)], radius=6, fill=color)
@@ -1143,11 +1475,12 @@ class ccb(Star):
         box_y = fy + 8
         draw.rounded_rectangle([(40,box_y),(W-40,box_y+50)], radius=10, fill=(180,50,80), outline=(180,50,80), width=2)
         draw.text((60, box_y+10), "📋 指令提示", fill=(180,50,80), font=F_SM)
-        draw.text((60, box_y+28), "ccbreport(本群统计)   |   ccbglobal(全局统计)(跨群统计)   |   hail   |   xnn   |   ccbchieve   |   ccbtoday", fill=(255,200,210), font=F_XS)
+        draw.text((60, box_y+28), "ccbtop | ccbvol | ccbmax | ccbclimax | ccbinfo | xnn | ccbachieve | ccbtoday", fill=(255,200,210), font=F_XS)
         fy = box_y + 50
         
-        import tempfile
-        save_path = os.path.join(tempfile.gettempdir(), "ccb_global.png")
+        cleanup_old_reports()
+        save_path = os.path.join(tempfile.gettempdir(), f"ccb_global_{time.time_ns()}.png")
+        img = img.crop((0, 0, W, min(H, fy + 40)))  # 按内容裁掉底部空白
         img.save(save_path)
         
         yield event.chain_result([
@@ -1158,7 +1491,6 @@ class ccb(Star):
 
     def _check_achievements(self, all_data, actor_id, combo_count, struggle_revenge_flag, group_id):
         """检查并解锁新成就，返回新解锁的成就列表"""
-        from datetime import datetime
         achievements = all_data.setdefault("_achievements", {})
         user_achs = achievements.setdefault(actor_id, [])
         new_achs = []
@@ -1217,27 +1549,16 @@ class ccb(Star):
         查看ccb成就
         用法：ccbachieve [@目标]
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         self_id = str(event.get_self_id())
-        target_user_id = next(
-            (str(seg.qq) for seg in event.get_messages()
-             if isinstance(seg, Comp.At) and str(seg.qq) != self_id),
-            str(event.get_sender_id())
-        )
+        target_user_id = self._resolve_target(event, self_id, str(event.get_sender_id()))
 
         all_data = self.read_data()
         achievements = all_data.setdefault("_achievements", {})
         user_achs = achievements.get(target_user_id, [])
 
-        nick = target_user_id
-        if event.get_platform_name() == "aiocqhttp":
-            try:
-                from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                assert isinstance(event, AiocqhttpMessageEvent)
-                stranger_info = await event.bot.api.call_action('get_stranger_info', user_id=target_user_id)
-                nick = stranger_info.get("nick", nick)
-            except:
-                pass
+        nick = await self._get_nick(event, target_user_id, group_id)
 
         lines = [f"🏆 {nick} 的ccb成就 🏆"]
         lines.append("━━━━━━━━━━━━━━━")
@@ -1257,24 +1578,19 @@ class ccb(Star):
         """
         按注入量排行
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         group_data = self.read_data().get(group_id, [])
         if not group_data:
             yield event.plain_result("当前群暂无ccb记录。")
             return
 
         top5 = sorted(group_data, key=lambda x: float(x.get(a3, 0)), reverse=True)[:5]
+        await self._prefetch_nicks(event, [r.get(a1) for r in top5], group_id)
         msg = "被注入量排行榜 TOP5：\n"
         for i, r in enumerate(top5, 1):
             uid = r[a1]
-            nick = uid
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    stranger_info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                    nick = stranger_info.get("nick", nick)
-                except:
-                    pass
+            nick = await self._get_nick(event, uid, group_id)
             msg += f"{i}. {nick} - 累计注入：{float(r[a3]):.2f}ml\n"
         yield event.plain_result(msg)
 
@@ -1284,14 +1600,11 @@ class ccb(Star):
         查询某人ccb信息：第一次对他ccb的人，被ccb的总次数，注入总量
         用法：ccbinfo [@目标]
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         # 解析 @ 目标，否则默认查询自己
         self_id = str(event.get_self_id())
-        target_user_id = next(
-            (str(seg.qq) for seg in event.get_messages()
-             if isinstance(seg, Comp.At) and str(seg.qq) != self_id),
-            str(event.get_sender_id())
-        )
+        target_user_id = self._resolve_target(event, self_id, str(event.get_sender_id()))
 
         # 读取群数据
         all_data = self.read_data()
@@ -1342,23 +1655,14 @@ class ccb(Star):
             first_actor = max(ccb_by.items(), key=lambda x: x[1].get("count", 0))[0]
 
         # 获取昵称
-        first_nick = first_actor or "未知"
-        if first_actor and event.get_platform_name() == "aiocqhttp":
-            try:
-                from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                assert isinstance(event, AiocqhttpMessageEvent)
-                stranger_info = await event.bot.api.call_action(
-                    'get_stranger_info', user_id=first_actor
-                )
-                first_nick = stranger_info.get("nick", first_actor)
-            except:
-                pass
+        target_nick = await self._get_nick(event, record.get(a1), group_id)
+        first_nick = await self._get_nick(event, first_actor, group_id, fallback="未知") if first_actor else "未知"
 
         # 绝顶次数
         climax_count = int(record.get(a6, 0))
         # 输出结果
         msg = (
-            f"【{record.get(a1)} 】\n"
+            f"【{target_nick}】\n"
             f"• 第一次ccbta的人：{first_nick}\n"
             f"• 被ccb次数：{total_num}\n"
             f"• ccb别人的次数：{cb_total}\n"
@@ -1375,7 +1679,8 @@ class ccb(Star):
         查看今日详细ccb日报（含海王/小南梁）
         用法：ccbtoday
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         today_start = time.time() - 86400  # 过去24小时
 
         # 读取日志
@@ -1473,32 +1778,17 @@ class ccb(Star):
                 xnn_val_list.append((uid, round(xnn, 2), n, v, a_today))
         xnn_val_rank = sorted(xnn_val_list, key=lambda x: x[1], reverse=True)[:5]
 
-        # 获取昵称（批量缓存）
-        nick_cache = {}
-        async def get_nick(uid):
-            if uid in nick_cache:
-                return nick_cache[uid]
-            nick = uid
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    assert isinstance(event, AiocqhttpMessageEvent)
-                    info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                    nick = info.get("nick", uid)
-                except:
-                    pass
-            nick_cache[uid] = nick
-            return nick
+        # 昵称统一读全局缓存（下面预取会写进去，命中后不再请求接口）
+        nick_cache = self._nick_cache
 
-        # 预加载前10个uid的昵称
+        # 预加载榜单里出现的 uid
         preload_uids = set()
         for uid, _ in executor_rank[:5]: preload_uids.add(uid)
         for uid, _ in target_rank[:5]: preload_uids.add(uid)
         for uid, _, _, _ in haiwang_rank[:3]: preload_uids.add(uid)
         for uid, _, _, _ in xnn_rank[:3]: preload_uids.add(uid)
         for uid, _, _, _, _ in xnn_val_rank: preload_uids.add(uid)
-        for uid in preload_uids:
-            await get_nick(uid)
+        await self._prefetch_nicks(event, preload_uids, group_id)
 
         # ====== 构造消息 ======
         msg_lines = [
@@ -1589,24 +1879,19 @@ class ccb(Star):
         按绝顶次数排行
         用法：ccbclimax
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         group_data = self.read_data().get(group_id, [])
         if not group_data:
             yield event.plain_result("当前群暂无ccb记录。")
             return
 
         top5 = sorted(group_data, key=lambda x: int(x.get(a6, 0)), reverse=True)[:5]
+        await self._prefetch_nicks(event, [r.get(a1) for r in top5], group_id)
         msg = "绝顶排行榜 TOP5：\n"
         for i, r in enumerate(top5, 1):
             uid = r[a1]
-            nick = uid
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    stranger_info = await event.bot.api.call_action("get_stranger_info", user_id=uid)
-                    nick = stranger_info.get("nick", nick)
-                except:
-                    pass
+            nick = await self._get_nick(event, uid, group_id)
             msg += f"{i}. {nick} - 绝顶{int(r.get(a6, 0))}次\n"
         yield event.plain_result(msg)
 
@@ -1616,7 +1901,8 @@ class ccb(Star):
         """
         按max值排行并输出产生者
         """
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         group_data = self.read_data().get(group_id, [])
         if not group_data:
             yield event.plain_result("当前群暂无ccb记录。")
@@ -1642,6 +1928,12 @@ class ccb(Star):
         # 排序
         entries.sort(key=lambda x: x[1], reverse=True)
         top5 = entries[:5]
+        await self._prefetch_nicks(
+            event,
+            [r.get(a1) for r, _ in top5]
+            + [aid for r, _ in top5 for aid, info in (r.get(a4, {}) or {}).items() if info.get("max")],
+            group_id,
+        )
 
         msg = "单次最大注入排行榜 TOP5：\n"
         for i, (r, max_val) in enumerate(top5, 1):
@@ -1663,80 +1955,13 @@ class ccb(Star):
             # 获取昵称
             nick = uid
             producer_nick = producer_id or "未知"
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    assert isinstance(event, AiocqhttpMessageEvent)
-                    # 获取被ccb者昵称
-                    try:
-                        stranger_info = await event.bot.api.call_action('get_stranger_info', user_id=uid)
-                        nick = stranger_info.get("nick", nick)
-                    except Exception:
-                        pass
-                    # 获取产生者昵称
-                    if producer_id:
-                        try:
-                            p_info = await event.bot.api.call_action('get_stranger_info', user_id=producer_id)
-                            producer_nick = p_info.get("nick", producer_nick)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+            nick = await self._get_nick(event, uid, group_id)
+            if producer_id:
+                producer_nick = await self._get_nick(event, producer_id, group_id)
 
             msg += f"{i}. {nick} - 单次最大：{max_val:.2f}ml（{producer_nick}）\n"
 
         yield event.plain_result(msg)
-
-    '''
-    @filter.command("haiwang")
-    async def haiwang(self, event: AstrMessageEvent):
-        """
-        海王榜
-        计算群中最后宫特质的群友
-        """
-        group_id = str(event.get_group_id())
-        all_data = self.read_data()
-        group_data = all_data.get(group_id, [])
-        if not group_data:
-            yield event.plain_result("当前群暂无ccb记录。")
-            return
-
-        # 聚合
-        stats = {}  # actor_id -> {"first": x, "actions": y}
-        for record in group_data:
-            ccb_by = record.get(a4, {})
-            for actor_id, info in ccb_by.items():
-                st = stats.setdefault(actor_id, {"first": 0, "actions": 0})
-                st["actions"] += info.get("count", 0)
-                if info.get("first"):
-                    st["first"] += 1
-
-        # 计算权重并排序
-        ranking = []
-        for actor_id, st in stats.items():
-            weight = st["first"] * 2 + st["actions"]
-            ranking.append((actor_id, st["first"], st["actions"], weight))
-        ranking.sort(key=lambda x: x[3], reverse=True)
-        top5 = ranking[:5]
-
-        # 构造输出
-        msg = "🏆 海王榜 TOP5 🏆\n"
-        for idx, (actor_id, first_cnt, actions_cnt, weight) in enumerate(top5, 1):
-            nick = actor_id
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    assert isinstance(event, AiocqhttpMessageEvent)
-                    info = await event.bot.api.call_action("get_stranger_info", user_id=actor_id)
-                    nick = info.get("nick", nick)
-                except:
-                    pass
-            msg += (
-                f"{idx}. {nick} - 海王值：{weight}\n"
-                # f"(首位：{first_cnt}次，ccb：{actions_cnt}次)\n"
-            )
-        yield event.plain_result(msg)
-    '''
 
     @filter.command("xnn")
     async def xnn(self, event: AstrMessageEvent):
@@ -1749,7 +1974,8 @@ class ccb(Star):
         w_vol = 0.1
         w_action = 0.5
 
-        group_id = str(event.get_group_id())
+        self._remember_sender(event)
+        group_id = self._group_key(event)
         all_data = self.read_data()
         group_data = all_data.get(group_id, [])
         if not group_data:
@@ -1775,20 +2001,12 @@ class ccb(Star):
 
         # 排序
         ranking.sort(key=lambda x: x[1], reverse=True)
-        top5 = ranking[:5]
+        await self._prefetch_nicks(event, [uid for uid, _ in ranking[:5]], group_id)
 
         # 构造输出
         msg = "💎 小南梁 TOP5 💎\n"
         for idx, (uid, xnn_val) in enumerate(ranking[:5], 1):
-            nick = uid
-            if event.get_platform_name() == "aiocqhttp":
-                try:
-                    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-                    assert isinstance(event, AiocqhttpMessageEvent)
-                    info = await event.bot.api.call_action("get_stranger_info", user_id=uid)
-                    nick = info.get("nick", nick)
-                except:
-                    pass
+            nick = await self._get_nick(event, uid, group_id)
             msg += (
                 f"{idx}. {nick} - XNN值：{xnn_val:.2f} \n"
                 # f"(被ccb次数：{num}，容量：{vol:.2f}ml，对他人ccb：{actions})\n"

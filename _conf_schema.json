@@ -15,7 +15,7 @@
     "description": "不能进行ccb的id列表",
     "type": "list",
     "default": [],
-    "hint": "当目标在此列表中时，不能对其ccb。"
+    "hint": "当目标在此列表中时，不能对其ccb。QQ 官方机器人需填 openid（与 QQ 号不同）。"
   },
   "self_ccb": {
     "description": "是否允许0721",
@@ -32,7 +32,21 @@
   "is_log": {
     "description": "完整日志记录",
     "type": "bool",
-    "default": "false",
-    "hint": "是否独立保留每一条ccb记录，包括双方与注入量。"
+    "default": false,
+    "hint": "是否独立保留每一条ccb记录，包括双方与注入量。开启后 ccbtoday 日报才有数据。"
+  },
+  "special_users": {
+    "description": "特殊用户列表",
+    "type": "list",
+    "default": [
+      "743901524"
+    ],
+    "hint": "这些用户拥有专属挣脱机制和更高的绝顶概率。QQ 官方机器人请填 openid。"
+  },
+  "admin_ids": {
+    "description": "管理员 id 白名单",
+    "type": "list",
+    "default": [],
+    "hint": "除平台管理员身份外，额外允许操作 ccbswitch 的用户 id。官方机器人拿不到群角色时可在此补充。"
   }
 }

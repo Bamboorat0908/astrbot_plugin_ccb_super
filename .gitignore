@@ -1,5 +1,6 @@
 .idea/
 __pycache__/
 *.pyc
+*.tmp
 nick_cache.json
 ccb_daily_summary.txt

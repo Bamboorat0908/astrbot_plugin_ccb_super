@@ -8,7 +8,12 @@ desc: |-
   成就系统（7个成就），以及次数/注入量/绝顶/max 多维排行榜、
   本群统计报告与跨群全局统计报告（图片）、今日日报（含海王/小南梁）等功能。
 
-  数据长期化存储于 data 目录（data/ccb.json），可配置完整日志（data/ccb_log.json）。
-version: 0.1.0
+  已适配 OneBot（aiocqhttp / NapCat / LLOneBot）与 QQ 官方机器人（qq_official），
+  官方机器人下自动降级：昵称缓存、跳过 QQ 头像、@ 解析兼容文本标记、admin_ids 兜底管理员。
+
+  数据长期化存储于插件数据目录（data/plugin_data/astrbot_plugin_ccb_super/ccb.json），
+  可配置完整日志（ccb_log.json）；写入原子化、读改写加锁，避免并发丢数据。
+version: 1.2.0
 author: Bamboorat0908
 repo: https://github.com/Bamboorat0908/astrbot_plugin_ccb_super
+astrbot_version: ">=4.0.0"
